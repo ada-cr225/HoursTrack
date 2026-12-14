@@ -10,7 +10,7 @@
 (() => {
   'use strict';
 
-  const VERSION = '1.6.2';
+  const VERSION = '1.6.3';
 
   // The page and the code must come from the same release. If an update arrived half-way
   // (e.g. a cached old app.js with a new index.html), throw away the app's cached files once and
@@ -158,16 +158,19 @@
     constructor(message, kind) { super(message); this.kind = kind; }
   }
 
-  async function api(params) {
+  async function api(params, opts) {
     if (!cfg) throw new ApiError('Not set up yet.', 'setup');
     const q = new URLSearchParams(Object.assign({}, params, { k: cfg.key }));
     const ctl = new AbortController();
-    const timer = setTimeout(() => ctl.abort(), TIMEOUT_MS);
+    let timedOut = false;
+    const timer = setTimeout(() => { timedOut = true; ctl.abort(); }, (opts && opts.timeout) || TIMEOUT_MS);
     let text;
     try {
       const resp = await fetch(cfg.url + '?' + q.toString(), { cache: 'no-store', redirect: 'follow', signal: ctl.signal });
       text = await resp.text();
     } catch (e) {
+      // A slow reply is not the same as no signal: the sheet may still have done the work.
+      if (timedOut) throw new ApiError('Google took too long to reply', 'timeout');
       throw new ApiError(navigator.onLine === false ? 'No internet connection' : 'Couldn\'t reach Google', 'network');
     } finally {
       clearTimeout(timer);
@@ -307,7 +310,7 @@
             res = await api(paramsFor(item));
           }
         } catch (e) {
-          setSync(e.kind === 'network' ? 'offline' : 'error', e.message);
+          setSync(e.kind === 'network' || e.kind === 'timeout' ? 'offline' : 'error', e.message);
           return;
         } finally {
           inflightId = null;
@@ -338,7 +341,7 @@
       try {
         res = await api({ api: 'overview' });
       } catch (e) {
-        setSync(e.kind === 'network' ? 'offline' : 'error', e.message);
+        setSync(e.kind === 'network' || e.kind === 'timeout' ? 'offline' : 'error', e.message);
         return;
       }
       if (res.ok) {
@@ -685,7 +688,8 @@
     const btn = $('cSave');
     btn.disabled = true; btn.textContent = 'Saving…';
     try {
-      const res = await api({ api: 'updateSettings', start, end, salary: String(salary) });
+      // Rebuilding the Log and Summary can take a while on a real sheet; give it up to 2 minutes.
+      const res = await api({ api: 'updateSettings', start, end, salary: String(salary) }, { timeout: 120000 });
       if (!res.ok) { msg.textContent = res.code === 'auth' ? 'Your access key was rejected.' : res.error; return; }
       applySnapshot(res);
       contractDirty = false;
@@ -693,7 +697,22 @@
       renderAll();
       loadCalendar(true);
     } catch (e) {
-      msg.textContent = e.kind === 'network' ? 'You need signal to change settings. Nothing was changed.' : e.message;
+      if (e.kind === 'timeout') {
+        msg.textContent = 'Google took too long to reply. The change may still have been saved — checking…';
+        setTimeout(async () => {
+          try {
+            const r = await api({ api: 'overview' });
+            if (r.ok) {
+              applySnapshot(r); contractDirty = false; renderAll(); loadCalendar(true);
+              const saved = r.settings && r.settings.start === start && r.settings.end === end && Number(r.settings.salary) === salary;
+              msg.className = saved ? 'okmsg' : 'err';
+              msg.textContent = saved ? 'Saved (the sheet was slow to confirm).' : 'Not saved. Try again.';
+            }
+          } catch (e2) { msg.textContent = 'Couldn\'t check. Look at the Settings tab in your sheet, or try again in a minute.'; }
+        }, 20000);
+      } else {
+        msg.textContent = e.kind === 'network' ? 'No connection to Google (' + e.message + '). Nothing was changed.' : e.message;
+      }
     } finally {
       btn.disabled = false; btn.textContent = 'Save to sheet';
     }
@@ -703,11 +722,11 @@
     const btn = $('mwCheck');
     btn.disabled = true; btn.textContent = 'Checking GOV.UK…';
     try {
-      const res = await api({ api: 'refreshRate' });
+      const res = await api({ api: 'refreshRate' }, { timeout: 60000 });
       if (res.ok) { applySnapshot(res); renderAll(); }
       else alert(res.error);
     } catch (e) {
-      alert(e.kind === 'network' ? 'You need signal to check GOV.UK.' : e.message);
+      alert(e.kind === 'network' ? 'You need signal to check GOV.UK.' : e.kind === 'timeout' ? 'GOV.UK or Google was slow to reply. Try again in a minute.' : e.message);
     } finally {
       btn.disabled = false; btn.textContent = 'Check GOV.UK now';
     }
